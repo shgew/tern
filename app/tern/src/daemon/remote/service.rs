@@ -36,6 +36,9 @@ pub struct Service {
 	/// `forward` allows: browser blocks on the host load their pages
 	/// through it (`super::pages`).
 	pub forward: bool,
+	/// Whether it is linked to a relay; `None` from a service too old to
+	/// say, which changes nothing of what the client knows.
+	pub relay:   Option<bool>,
 }
 
 /// How a host's service is brought to the newest build.

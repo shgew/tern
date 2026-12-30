@@ -1,0 +1,8 @@
+# Pairing from the phone with a code of a computer that uses no relay: the confirm card says it
+# works only on that computer's network or a VPN.
+size 390 844 3
+phone
+home-indicator 34
+ready
+remote scan-code can@studio 581 no-relay
+shot phone-settings-pair-relay-off

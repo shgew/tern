@@ -473,6 +473,7 @@ impl From<&Service> for pb::Service {
 			updates: s.updates,
 			fetches: s.fetches,
 			forward: s.forward,
+			relay:   s.relay,
 		}
 	}
 }
@@ -487,6 +488,7 @@ impl From<pb::Service> for Service {
 			updates: s.updates,
 			fetches: s.fetches,
 			forward: s.forward,
+			relay:   s.relay,
 		}
 	}
 }
@@ -998,6 +1000,7 @@ mod tests {
 			updates: true,
 			fetches: false,
 			forward: true,
+			relay:   Some(false),
 		}
 	}
 

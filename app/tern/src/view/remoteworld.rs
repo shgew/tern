@@ -133,9 +133,15 @@ pub enum Remote {
 	PairRefused(String),
 	/// The phone's scanner reads a pairing code for `user@name` (a sample
 	/// host key) whose code has `left` seconds to go (`0`: the link does not
-	/// say), without a camera: the confirm card shows.
-	#[op("remote scan-code {address} {left}")]
-	ScanCode(String, u64),
+	/// say), without a camera: the confirm card shows. `no-relay`: the code
+	/// says its host uses no relay.
+	#[op("remote scan-code {address} {left} [{reach}]")]
+	ScanCode(String, u64, Option<Reach>),
+	/// The system opens a pairing link for `user@name` (a sample host key):
+	/// Tern asks, as the window's shell does. `no-relay`: the link says its
+	/// host uses no relay.
+	#[op("remote pair-link {address} [{reach}]")]
+	PairLink(String, Option<Reach>),
 	/// Opens the scanner (headless, its camera is unsupported and says so).
 	#[op("remote scan")]
 	Scan,
@@ -269,6 +275,15 @@ pub enum Build {
 	/// A packaged build of this version.
 	#[op("{version}")]
 	Version(String),
+}
+
+/// Where the host of `remote scan-code`'s code is reached from, when not
+/// anywhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Grammar)]
+pub enum Reach {
+	/// It uses no relay: its network or VPN only.
+	#[op("no-relay")]
+	NoRelay,
 }
 
 /// The system service `remote service` stages.
@@ -410,6 +425,7 @@ impl Remote {
 						updates: kind.is_none(),
 						fetches: *kind == Some(Kind::System),
 						forward: true,
+						relay:   None,
 					},
 				};
 				app.session.set_host_service(id, service);
@@ -507,8 +523,15 @@ impl Remote {
 				let id = app.session.stage_host(address).map_err(failed)?;
 				app.session.refuse_pairing(id);
 			},
-			Self::ScanCode(address, left) => {
-				super::scan::stage_code(app, address, *left).map_err(failed)?;
+			Self::PairLink(address, reach) => {
+				let (user, name) = address
+					.split_once('@')
+					.ok_or_else(|| failed(format!("{address} is not user@name")))?;
+				let link = super::scan::sample_link(user, name, None, reach.is_none());
+				super::pair::open_url(app, &link.to_url());
+			},
+			Self::ScanCode(address, left, reach) => {
+				super::scan::stage_code(app, address, *left, reach.is_none()).map_err(failed)?;
 				app.render();
 			},
 			Self::Scan => {

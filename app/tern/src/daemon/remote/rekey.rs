@@ -42,6 +42,7 @@ pub fn rekey(old: NodeId, new: NodeId, known_hosts: &Path) {
 		failed("known_hosts", &error);
 	}
 	super::addresses::rekey(&super::addresses::beside(known_hosts), old, new);
+	super::relayless::rekey(&super::relayless::beside(known_hosts), old, new);
 	if let Err(error) = spec::rekey_saved(old, new) {
 		failed("hosts", &error);
 	}
@@ -139,6 +140,8 @@ mod tests {
 		let addresses = super::super::addresses::beside(&known_hosts);
 		let addr = std::net::SocketAddr::from(([192, 168, 1, 2], 8376));
 		super::super::addresses::remember(&addresses, old, addr);
+		let marks = super::super::relayless::beside(&known_hosts);
+		super::super::relayless::set(&marks, old, true);
 		std::fs::write(dir.path().join("hosts"), format!("me@{old}\tWork\nme@{other}\n"))
 			.expect("hosts");
 		let settings = Settings {
@@ -175,6 +178,8 @@ mod tests {
 		]);
 		assert_eq!(super::super::addresses::remembered(&addresses, new), Some(addr));
 		assert_eq!(super::super::addresses::remembered(&addresses, old), None);
+		assert!(super::super::relayless::marked(&marks, new), "it still uses no relay");
+		assert!(!super::super::relayless::marked(&marks, old));
 		let hosts: Vec<(String, Option<String>)> = spec::hosts()
 			.into_iter()
 			.map(|h| (h.spec.to_string(), h.name))

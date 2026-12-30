@@ -61,7 +61,7 @@ pub(super) fn discrete(cloud: &CloudSettings) -> CloudSettings {
 /// Builds the page.
 pub fn build(doc: &mut Document, prefs: kit::Prefs, model: &mut TernPrefsModel) {
 	// Only a desktop serves its sessions and keeps the relay choice: a browser
-	// tab and iOS are clients.
+	// tab and iOS are clients, and a phone takes its host's word on the relay.
 	#[cfg(desktop)]
 	{
 		let sec = section(doc, prefs, &stencil_i18n::tr!("prefs.hosts.sharing"));

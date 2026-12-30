@@ -861,6 +861,7 @@ pub fn pair(app: &mut Tern, link: crate::daemon::remote::pair::Link) {
 			addrs_join = stencil_i18n::Arg::display(&(addrs.join(", "))),
 		));
 	}
+	facts.extend(super::pair::reach_limit(link.relay).map(std::borrow::Cow::into_owned));
 	facts.push(tr!(
 		"stage.ask.host_key",
 		link_fingerprint = stencil_i18n::Arg::display(&link.fingerprint),

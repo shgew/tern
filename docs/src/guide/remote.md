@@ -214,7 +214,7 @@ machine: a computer's covers both the sessions it serves and the hosts it
 connects to. With it off, that machine's Tern never contacts the relay or the
 public STUN servers, and never asks the router to forward a port. On a computer
 without a window, put `"relay": false` in `settings.json`; the running service
-follows at once. Phones have no switch.
+follows at once. Phones have no switch: they follow each computer.
 
 Devices then connect over a network they are both on: your LAN, or a VPN such
 as Tailscale, WireGuard, ZeroTier or Cloudflare Mesh. A pairing code offers
@@ -226,8 +226,10 @@ After turning it off, scan a new code (**Connect from mobile…**) on each phone
 already paired, unless the phone already connects over Tailscale, Mesh or
 directly: older codes do not carry LAN or VPN addresses.
 
-- A paired phone is not told of the setting: it may still try the relay, where
-  it no longer finds the computer.
+- A phone running a Tern from before this setting may still try the relay from
+  its side until you update it.
+- Turn the relay back on and a paired phone learns it the next time it
+  connects directly, or when it scans a new code.
 - Notifications to a phone whose app is closed use Tern's push service, not
   the relay, so this switch does not stop them. See
   [Notifications and the Live Activity](../guides/mobile.md#notifications-and-the-live-activity).

@@ -8,6 +8,8 @@
 #[cfg(desktop)]
 mod sheet;
 
+use std::borrow::Cow;
+
 #[cfg(desktop)]
 pub use sheet::{Script, Sheet, Step, is_open, open, state};
 use stencil_i18n::tr;
@@ -53,6 +55,12 @@ fn ask(app: &mut Tern, link: Link, url: &str) {
 	} else {
 		super::ask::pair(app, link);
 	}
+}
+
+/// What a pairing confirmation says of where the host can be reached, when
+/// it uses no relay (`relay` as its link says).
+pub(in crate::view) fn reach_limit(relay: bool) -> Option<Cow<'static, str>> {
+	(!relay).then(|| tr!("stage.ask.network_only"))
 }
 
 /// Pairs with the host pairing link `url` names, which the user agreed to
@@ -142,6 +150,7 @@ mod tests {
 			secret: URL_SAFE_NO_PAD.encode([5; SECRET_LEN]),
 			expires: None,
 			addrs: Vec::new(),
+			relay: true,
 		};
 		let address = link.spec().to_string();
 		let paired = |app: &Tern| app.session.hosts().iter().any(|h| h.address() == address);
@@ -175,6 +184,7 @@ mod tests {
 			secret: URL_SAFE_NO_PAD.encode([5; SECRET_LEN]),
 			expires: None,
 			addrs: Vec::new(),
+			relay: true,
 		};
 		// By its address: this machine may share the name.
 		let address = link.spec().to_string();

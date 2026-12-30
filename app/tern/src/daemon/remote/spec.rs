@@ -405,7 +405,24 @@ pub fn forget_host(spec: &HostSpec) -> io::Result<()> {
 		io::Error::other(stencil_i18n::tr!("daemon.remote_spec.no_config_directory",).into_owned())
 	})?;
 	forget_in(&path, spec)?;
+	#[cfg(native)]
+	forget_mark(spec);
 	forget_picked(spec)
+}
+
+/// Forgets that `spec`'s host uses no relay, should that be remembered.
+#[cfg(native)]
+fn forget_mark(spec: &HostSpec) {
+	let Some(known_hosts) = super::known_hosts_path() else {
+		return;
+	};
+	let fingerprint = spec.endpoint_id().map_or_else(
+		|| stencil_net::pins::KnownHosts::at(&known_hosts).pinned(&spec.authority()),
+		|id| Some(id.fingerprint()),
+	);
+	if let Some(fingerprint) = fingerprint {
+		super::relayless::forget(&super::relayless::beside(&known_hosts), &fingerprint);
+	}
 }
 
 /// Moves saved host `spec` to place `to` among the saved hosts (0 is first;

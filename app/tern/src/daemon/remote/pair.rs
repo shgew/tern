@@ -19,19 +19,19 @@
 //! an SSH server does not read; the usual challenge follows, so the phone
 //! still proves it holds that key, and later connections need no secret.
 
-use std::net::SocketAddr;
 #[cfg(desktop)]
 use std::{
 	fmt::Write as _,
 	fs::OpenOptions,
 	io::{self, Read as _, Write as _},
-	path::{Path, PathBuf},
+	path::PathBuf,
 };
+use std::{net::SocketAddr, path::Path};
 
 use stencil_encoding::base64::{Engine as _, URL_SAFE_NO_PAD};
-use stencil_net::NodeId;
 #[cfg(desktop)]
 use stencil_net::{Interfaces, Network, NodeKey};
+use stencil_net::{NodeId, pins::KnownHosts};
 #[cfg(desktop)]
 use stencil_sshkey::{self as sshkey, PublicKey};
 
@@ -39,7 +39,7 @@ use stencil_sshkey::{self as sshkey, PublicKey};
 use super::relay;
 #[cfg(desktop)]
 use super::{HOST_KEYS, user_keys::UserKeys};
-use super::{HostSpec, spec};
+use super::{HostSpec, relayless, spec};
 
 /// The link's scheme (declared in the app's `Info.plist`s).
 pub const SCHEME: &str = "tern";
@@ -51,7 +51,9 @@ const MAX_LINK: usize = 1024;
 /// The longest host name or user a link may carry.
 const MAX_NAME: usize = 64;
 /// The link's fields given once, in [`Link::parse`]'s order.
-const FIELDS: [&str; 8] = ["v", "id", "fp", "name", "user", "key", "exp", "addr"];
+const FIELDS: [&str; 9] = ["v", "id", "fp", "name", "user", "key", "exp", "addr", "relay"];
+/// What the link's `relay` field says of a host that uses none.
+const NO_RELAY: &str = "none";
 /// The field each address past the first goes in, once per address: Terns
 /// that read only `addr` skip it (a second `addr` would fail their parse).
 const ALT: &str = "alt";
@@ -74,7 +76,7 @@ const MAX_OFFERS_FILE: u64 = 16 << 10;
 ///
 /// The form: `tern://pair?v=1&id=<endpoint id>`
 /// `&fp=<SHA256:…>&name=<host>&user=<user>&key=<secret>`
-/// `[&exp=<unix seconds>][&addr=<ip:port>[&alt=<ip:port>…]]`
+/// `[&exp=<unix seconds>][&addr=<ip:port>[&alt=<ip:port>…]][&relay=none]`
 /// (query values form-encoded; the id in base32).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -95,6 +97,10 @@ pub struct Link {
 	/// private network it is on, best first (the first in `addr`, the rest
 	/// in [`ALT`]).
 	pub addrs:       Vec<SocketAddr>,
+	/// Whether the host may be reached through the relay. A host that uses
+	/// none says `relay=none`; a link without the field (an older host's
+	/// among them) reads `true`.
+	pub relay:       bool,
 }
 
 /// Why a link is not a pairing link Tern takes.
@@ -172,7 +178,7 @@ impl Link {
 		{
 			return Err(LinkError::NotPair);
 		}
-		let mut fields: [Option<String>; 8] = Default::default();
+		let mut fields: [Option<String>; 9] = Default::default();
 		let mut alts = Vec::new();
 		for (key, value) in parsed.query_pairs() {
 			if key == ALT {
@@ -187,7 +193,7 @@ impl Link {
 			}
 			fields[at] = Some(value.into_owned());
 		}
-		let [v, id, fp, name, user, key, exp, addr] = fields;
+		let [v, id, fp, name, user, key, exp, addr, relay] = fields;
 		if v.ok_or(LinkError::Missing("version"))? != VERSION {
 			return Err(LinkError::Version);
 		}
@@ -233,7 +239,8 @@ impl Link {
 			.map(|a| a.parse::<SocketAddr>().map_err(|_| LinkError::BadAddr))
 			.collect::<Result<_, _>>()?;
 		let expires = exp.and_then(|e| e.parse::<i64>().ok());
-		Ok(Self { id, fingerprint, name: name.to_owned(), user, secret, expires, addrs })
+		let relay = relay.as_deref() != Some(NO_RELAY);
+		Ok(Self { id, fingerprint, name: name.to_owned(), user, secret, expires, addrs, relay })
 	}
 
 	/// The link as text (what the QR code encodes).
@@ -256,6 +263,9 @@ impl Link {
 		for addr in addrs {
 			query.append_pair(ALT, &addr.to_string());
 		}
+		if !self.relay {
+			query.append_pair("relay", NO_RELAY);
+		}
 		format!("{SCHEME}://pair?{}", query.finish())
 	}
 
@@ -276,6 +286,21 @@ impl Link {
 			port: addr.port(),
 			user: Some(self.user.clone()),
 		})
+	}
+
+	/// Takes in what scanning this link says of the host, before the first
+	/// dial: pins its key in `known_hosts` for the endpoint id and each
+	/// address (every way pinned to the key is one connecting tries), and
+	/// records beside it whether the host uses a relay. A failure to write
+	/// is logged. Blocks.
+	pub fn remember(&self, known_hosts: &Path) {
+		let known = KnownHosts::at(known_hosts);
+		for spec in std::iter::once(self.spec()).chain(self.addr_specs()) {
+			if let Err(error) = known.trust(&spec.authority(), &self.fingerprint) {
+				tracing::warn!(error = %error, "cannot pin the paired host's key");
+			}
+		}
+		relayless::set(&relayless::beside(known_hosts), self.id, !self.relay);
 	}
 }
 
@@ -621,19 +646,21 @@ pub fn network_addrs() -> Vec<SocketAddr> {
 		.collect()
 }
 
-/// The addresses a pairing link carries: `network`'s when the relay reaches
-/// this computer too (`relayed`), else `direct`'s, the only way in: `None`, no
-/// code, when there are none.
+/// What a pairing link says of the relay and where to reach this computer:
+/// whether through the relay, and at which addresses (`network`'s with a
+/// relay, `direct`'s without). Without a relay the addresses are the only way
+/// in: `None`, no code, without one.
 #[cfg(desktop)]
 fn offered(
 	relayed: bool,
 	network: impl FnOnce() -> Vec<SocketAddr>,
 	direct: impl FnOnce() -> Vec<SocketAddr>,
-) -> Option<Vec<SocketAddr>> {
+) -> Option<(bool, Vec<SocketAddr>)> {
 	if relayed {
-		return Some(network());
+		return Some((true, network()));
 	}
-	Some(direct()).filter(|addrs| !addrs.is_empty())
+	let addrs = direct();
+	(!addrs.is_empty()).then_some((false, addrs))
 }
 
 /// Where a phone reaches a host that uses no relay: the one address the
@@ -710,7 +737,15 @@ pub fn restart_replaced_service() {
 /// user has no name; for people.
 #[cfg(desktop)]
 pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
-	// The user's own service goes by their setting.
+	let service = super::install::installed(true).unwrap_or_default();
+	// No code for a service that would be refused its relay.
+	let asked = service
+		.relay
+		.as_deref()
+		.map(|asked| relay::of_installed(asked, service.relay_ca.as_deref()));
+	let relayed = relay::of_service(relay::allowed(), asked)
+		.map_err(|refused| refused.to_string())?
+		.is_some_and(|infra| infra.relay.is_some());
 	let direct = || {
 		let service = super::install::installed(true).unwrap_or_default();
 		let listed = stencil_os::net::addresses().unwrap_or_default();
@@ -718,7 +753,7 @@ pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
 		let primary = primary.as_ref().map(|p| p.interface.as_str());
 		direct_addrs(service.listen, &listed, primary)
 	};
-	let addrs = offered(relay::allowed(), network_addrs, direct)
+	let (relay, addrs) = offered(relayed, network_addrs, direct)
 		.ok_or_else(|| stencil_i18n::tr!("daemon.remote_pair.no_address").into_owned())?;
 	let (id, fingerprint) = host_key(dir).map_err(|e| {
 		stencil_i18n::tr!("files_carly.pair_sheet.the_host_key_e", e = stencil_i18n::Arg::display(&e))
@@ -745,6 +780,7 @@ pub fn code(dir: &Path, now: i64) -> Result<(Link, Offer), String> {
 		secret: offer.secret.clone(),
 		expires: Some(offer.expires),
 		addrs,
+		relay,
 	};
 	Ok((link, offer))
 }
@@ -803,7 +839,7 @@ pub(super) fn main(args: &[String]) -> std::process::ExitCode {
 			minutes = LIFETIME / 60,
 		)
 	);
-	if !relay::allowed() {
+	if !link.relay {
 		outln!("{}", stencil_i18n::tr!("daemon.remote_pair.relay_off"));
 	}
 	ExitCode::SUCCESS
@@ -855,14 +891,24 @@ mod tests {
 				SocketAddr::from(([100, 64, 1, 2], 8376)),
 				SocketAddr::from(([100, 96, 3, 4], 8376)),
 			],
+			relay: true,
 		}
+	}
+
+	#[test]
+	fn a_link_says_relay_none_only_for_a_host_that_uses_no_relay() {
+		let with = link().to_url();
+		assert!(!with.contains("relay"), "{with}");
+		let without = Link { relay: false, ..link() };
+		assert_eq!(without.to_url(), format!("{with}&relay=none"));
+		assert_eq!(Link::parse(&without.to_url()), Ok(without));
+		assert!(Link::parse(&with).expect("parses").relay);
 	}
 
 	/// A host that uses no relay is offered where a phone can reach it:
 	/// Tailscale, the default route's interface, then the other private
 	/// addresses of interfaces that are up, each IPv4 first; never loopback,
 	/// link-local, unspecified or public ones.
-	#[cfg(desktop)]
 	#[test]
 	fn a_host_with_no_relay_is_offered_at_its_private_addresses() {
 		use stencil_os::net::Link;
@@ -890,27 +936,28 @@ mod tests {
 			on("zt0", "0.0.0.0", true),
 			on("en0", "192.168.1.20", true),
 		];
-		let at = |listen: Option<&str>, listed: &[stencil_os::net::Address]| {
-			direct_addrs(listen.map(|a| a.parse().expect("address")), listed, Some("en0"))
+		let at = |listen: Option<&str>| {
+			direct_addrs(listen.map(|a| a.parse().expect("address")), &listed, Some("en0"))
 				.iter()
 				.map(ToString::to_string)
 				.collect::<Vec<_>>()
 		};
-		assert_eq!(at(None, &listed), [
+		assert_eq!(at(None), [
 			"100.101.102.103:8376",
 			"192.168.1.20:8376",
 			"10.8.0.2:8376",
 			"[fd12::5]:8376",
 		]);
-		assert_eq!(at(Some("0.0.0.0:9000"), &listed), [
+		assert_eq!(at(Some("[::]:9000"))[..2], ["100.101.102.103:9000", "192.168.1.20:9000"]);
+		assert_eq!(at(Some("0.0.0.0:9000")), [
 			"100.101.102.103:9000",
 			"192.168.1.20:9000",
 			"10.8.0.2:9000",
 		]);
-		assert_eq!(at(Some("192.168.7.7:9001"), &listed), ["192.168.7.7:9001"]);
-		assert!(at(Some("127.0.0.1:9001"), &listed).is_empty());
-		assert!(at(Some("[::1]:9001"), &listed).is_empty());
-		assert!(at(None, &listed[..1]).is_empty());
+		assert_eq!(at(Some("192.168.7.7:9001")), ["192.168.7.7:9001"]);
+		assert!(at(Some("127.0.0.1:9001")).is_empty());
+		assert!(at(Some("[::1]:9001")).is_empty());
+		assert!(direct_addrs(None, &listed[..1], None).is_empty());
 
 		// Privacy addresses and aliases do not crowd the VPN out.
 		let crowded = [
@@ -921,12 +968,11 @@ mod tests {
 			on("en1", "10.1.0.2", true),
 			on("wg0", "10.8.0.2", true),
 		];
-		assert_eq!(at(None, &crowded), [
-			"192.168.1.20:8376",
-			"10.8.0.2:8376",
-			"10.1.0.2:8376",
-			"[fd12::5]:8376",
-		]);
+		let offered: Vec<String> = direct_addrs(None, &crowded, Some("en0"))
+			.iter()
+			.map(|addr| addr.ip().to_string())
+			.collect();
+		assert_eq!(offered, ["192.168.1.20", "10.8.0.2", "10.1.0.2", "fd12::5"]);
 	}
 
 	/// Container and VM networks never take a VPN's place in a code, and the
@@ -977,10 +1023,10 @@ mod tests {
 
 	#[cfg(desktop)]
 	#[test]
-	fn a_code_without_the_relay_needs_an_address() {
+	fn a_code_says_whether_the_relay_reaches_the_host() {
 		let at = |port| vec![SocketAddr::from(([192, 168, 1, 20], port))];
-		assert_eq!(offered(true, Vec::new, || at(2)), Some(Vec::new()));
-		assert_eq!(offered(false, || at(1), || at(2)), Some(at(2)));
+		assert_eq!(offered(true, Vec::new, || at(2)), Some((true, Vec::new())));
+		assert_eq!(offered(false, || at(1), || at(2)), Some((false, at(2))));
 		assert_eq!(offered(false, || at(1), Vec::new), None, "no way in, no code");
 	}
 

@@ -148,6 +148,10 @@ message Service {
   bool forward = 6;
   // It takes `Fetch` over the link (the system service).
   bool fetches = 7;
+  // It is linked to a relay, so clients may reach it by its endpoint id
+  // through one; `false` with `--relay none` or the relay setting off. Unset
+  // from a service too old to say.
+  optional bool relay = 8;
 }
 
 // The first frame of a bidirectional stream the client opens beside the

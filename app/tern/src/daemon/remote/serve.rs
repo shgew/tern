@@ -132,6 +132,8 @@ struct Server {
 	connections: Connections,
 	/// The updates over the link it takes, and the restart one asks for.
 	updates:     Updates,
+	/// Whether it is linked to a relay, as every acceptance says.
+	relay:       bool,
 }
 
 /// What admits the service's connections: the gate every one passes and
@@ -171,6 +173,7 @@ impl Server {
 			updates: matches!(self.updates.takes, Some(Takes::Build(_))),
 			fetches: matches!(self.updates.takes, Some(Takes::Newest(_))),
 			forward,
+			relay: Some(self.relay),
 		}
 	}
 }
@@ -201,18 +204,10 @@ impl Args {
 	/// Holds a user's own service to
 	/// [`Settings::relay`](crate::settings::Settings::relay) off: no relay, no
 	/// STUN server, no router port mapping.
-	///
-	/// # Errors
-	/// What to print: `--relay` named a relay, which the setting refuses, also
-	/// when a running service starts again because the setting changed.
-	fn keep_off_relay(&mut self) -> Result<(), String> {
-		if self.named_relay && self.relay.relay.is_some() {
-			return Err(stencil_i18n::tr!("daemon.remote_serve.relay_off").into_owned());
-		}
+	fn hold_off_relay(&mut self) {
 		self.relay = Infra::none();
 		self.punch.stun_servers = Some(Vec::new());
 		self.punch.portmap = false;
-		Ok(())
 	}
 }
 
@@ -644,18 +639,23 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 	// A user's own service goes by their relay setting; the system service
 	// (root) does not read it.
 	let allowed = args.user.then(super::relay::allowed);
-	if allowed == Some(false)
-		&& let Err(error) = args.keep_off_relay()
-	{
-		errln!(
-			"{}",
-			stencil_i18n::tr!(
-				"daemon.remote_serve.serve_2",
-				error = stencil_i18n::Arg::display(&error),
-			)
-		);
-		errln!("{}", stencil_i18n::tr!("daemon.remote_serve.see_help"));
-		return ExitCode::from(2);
+	let asked = args.named_relay.then(|| args.relay.clone());
+	match super::relay::of_service(allowed != Some(false), asked) {
+		Ok(Some(_)) => {},
+		Ok(None) => args.hold_off_relay(),
+		// Also when a running service starts again because the setting
+		// changed.
+		Err(refused) => {
+			errln!(
+				"{}",
+				stencil_i18n::tr!(
+					"daemon.remote_serve.serve_2",
+					error = stencil_i18n::Arg::display(&refused),
+				)
+			);
+			errln!("{}", stencil_i18n::tr!("daemon.remote_serve.see_help"));
+			return ExitCode::from(2);
+		},
 	}
 	#[cfg(unix)]
 	let mode = if args.user {
@@ -732,6 +732,7 @@ pub(super) fn main(args: &[String]) -> ExitCode {
 			whois: Arc::new(Semaphore::new(MAX_WHOIS)),
 		},
 		updates: Updates { takes, restart: Restart::default() },
+		relay: args.relay.relay.is_some(),
 	});
 	// A policy that admits nobody is the install's default: say so before
 	// the first login is refused (warnings reach standard error too).

@@ -135,6 +135,8 @@ struct Found {
 	key:     String,
 	/// When its code stops working (Unix seconds), when it says.
 	expires: Option<i64>,
+	/// Whether the host may be reached through the relay.
+	relay:   bool,
 	/// The system opened it (no camera ran): Cancel closes the sheet.
 	linked:  bool,
 }
@@ -532,6 +534,9 @@ fn sync_phone(app: &mut Tern) {
 						<div class="tn-pp-id">
 							<div class="tn-pp-t">{tr!("stage.scan.pair_with", name = f.name.as_str())}</div>
 							<div class="tn-pp-m">{format!("{}@{}", f.user, f.name)}</div>
+							if let Some(limit) = super::pair::reach_limit(f.relay) {
+								<div class="tn-pp-m tn-pp-reach">{limit}</div>
+							}
 						</div>
 					</div>
 					<div class="ps-group tn-pp-rows">
@@ -609,6 +614,7 @@ fn found(app: &mut Tern, url: String) {
 		user: link.user,
 		key: short_key(&link.fingerprint),
 		expires: link.expires,
+		relay: link.relay,
 		linked: false,
 	});
 	sync_phone(app);
@@ -682,13 +688,13 @@ fn by_address(app: &mut Tern) {
 /// Shows the phone scanner as having read a code for `address`
 /// (`user@name`, the sample host key), without a camera.
 ///
-/// Its code expires `left` seconds from now (`0`: the link does not say);
-/// scenarios
-/// stage the confirm card with it.
+/// Its code expires `left` seconds from now (`0`: the link does not say), and
+/// its host is reached through the relay or not (`relay`); scenarios stage the
+/// confirm card with it.
 ///
 /// # Errors
 /// Off the phone shell, or when `address` is not `user@name`.
-pub fn stage_code(app: &mut Tern, address: &str, left: u64) -> Result<(), String> {
+pub fn stage_code(app: &mut Tern, address: &str, left: u64, relay: bool) -> Result<(), String> {
 	if !super::phone::on(app) {
 		return Err(tr!("stage.scan.phone_scanner_only").into_owned());
 	}
@@ -696,18 +702,25 @@ pub fn stage_code(app: &mut Tern, address: &str, left: u64) -> Result<(), String
 		.split_once('@')
 		.ok_or_else(|| format!("{address} is not user@name"))?;
 	open_phone(app);
+	let expires = (left > 0).then(|| now(app) + left as i64);
+	found(app, sample_link(user, name, expires, relay).to_url());
+	Ok(())
+}
+
+/// A scenario's pairing link: `user` on the host `name` with the sample host
+/// key and a fixed secret.
+pub fn sample_link(user: &str, name: &str, expires: Option<i64>, relay: bool) -> Link {
 	let (id, fingerprint) = sample_host();
-	let link = Link {
+	Link {
 		id,
 		fingerprint,
 		name: name.to_owned(),
 		user: user.to_owned(),
 		secret: URL_SAFE_NO_PAD.encode([42; SECRET_LEN]),
-		expires: (left > 0).then(|| now(app) + left as i64),
+		expires,
 		addrs: Vec::new(),
-	};
-	found(app, link.to_url());
-	Ok(())
+		relay,
+	}
 }
 
 /// The preview's painter: the latest frame covering the content box (the

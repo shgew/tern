@@ -266,6 +266,11 @@
 			text-overflow: ellipsis;
 			white-space: nowrap;
 		}
+		/* where the computer can be reached from: said whole, never cut off */
+		.tn-pp-reach {
+			white-space: normal;
+			color: var(--t2);
+		}
 		.tn-card .tn-pp-left,
 		.tn-pp-left {
 			font-variant-numeric: tabular-nums;

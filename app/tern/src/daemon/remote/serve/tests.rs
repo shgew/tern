@@ -35,6 +35,7 @@ use crate::daemon::{
 	remote::{
 		pair,
 		proto::{self, ClientMsg, Codec, ServerMsg},
+		relay::{of_installed, of_service},
 		tunnel,
 		user_keys::PAIRED,
 	},
@@ -92,13 +93,26 @@ fn a_service_held_off_the_relay_asks_nobody_and_refuses_a_named_relay() {
 	let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 	for asked in [&["--user"][..], &["--user", "--relay", "none"]] {
 		let mut off = parse(&args(asked)).expect("parses");
-		assert_eq!(off.keep_off_relay(), Ok(()), "{asked:?}");
+		off.hold_off_relay();
 		assert!(off.relay.relay.is_none(), "{asked:?}");
 		assert_eq!(off.punch.stun_servers, Some(Vec::new()), "{asked:?}");
 		assert!(!off.punch.portmap, "{asked:?}");
 	}
-	let mut named = parse(&args(&["--user", "--relay", "https://relay.example"])).expect("parses");
-	assert!(named.keep_off_relay().is_err());
+	// What a service given `--relay asked` uses, its setting allowed or not.
+	let url = "https://relay.example";
+	let used = |allowed, asked: Option<&str>| {
+		of_service(allowed, asked.map(|asked| of_installed(asked, None)))
+			.map(|infra| infra.map(|infra| infra.relay.map(|relay| relay.url)))
+			.map_err(|refused| refused.to_string())
+	};
+	let named = |url: &str| Some(Some(url.parse().expect("url")));
+	assert_eq!(used(true, Some(url)), Ok(named(url)));
+	assert_eq!(used(true, Some("none")), Ok(Some(None)));
+	assert!(used(true, None).is_ok_and(|infra| infra.flatten().is_some()), "the default");
+	assert_eq!(used(false, None), Ok(None));
+	assert_eq!(used(false, Some("none")), Ok(None));
+	let refused = used(false, Some(url)).expect_err("a named relay with the setting off");
+	assert!(refused.contains("Use Stencil's relay"), "{refused}");
 }
 
 #[test]
@@ -955,6 +969,7 @@ fn each_refusal_is_logged_with_its_cause_and_key_but_sounds_the_same_to_the_peer
 					whois: Arc::new(Semaphore::new(1)),
 				},
 				updates:     Updates { takes: None, restart: Restart::default() },
+				relay:       false,
 			});
 			let hello = ClientMsg::Hello {
 				version:   proto::VERSION,
@@ -1083,6 +1098,7 @@ fn a_window_updates_a_users_service_over_its_link_from_the_build_index() {
 			takes:   Some(Takes::Build(install.clone())),
 			restart: Restart::default(),
 		},
+		relay:       false,
 	});
 	let (bound, addr) = flume::bounded(1);
 	let served = Arc::clone(&server);
@@ -1204,6 +1220,7 @@ fn forwarding(
 			whois: Arc::new(Semaphore::new(1)),
 		},
 		updates:     Updates { takes: None, restart: Restart::default() },
+		relay:       false,
 	});
 	(server, host)
 }
@@ -1833,6 +1850,7 @@ fn a_fresh_device_pairs_once_with_a_code_and_reconnects_without_it() {
 			whois: Arc::new(Semaphore::new(1)),
 		},
 		updates:     Updates { takes: None, restart: Restart::default() },
+		relay:       false,
 	});
 	let (bound, addr) = flume::bounded(1);
 	let served = Arc::clone(&server);
@@ -1938,6 +1956,7 @@ fn a_device_pinned_to_a_hosts_legacy_key_moves_to_its_new_one() {
 			whois: Arc::new(Semaphore::new(1)),
 		},
 		updates:     Updates { takes: None, restart: Restart::default() },
+		relay:       false,
 	});
 	let (bound, addr) = flume::bounded(1);
 	let opts = tls::TlsOpts { legacy_until: u64::MAX, ..profile::tls(IDLE, true) };

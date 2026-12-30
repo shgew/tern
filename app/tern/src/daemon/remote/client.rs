@@ -14,7 +14,7 @@ use std::{
 	path::PathBuf,
 	sync::{
 		Arc, LazyLock, Weak,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -52,7 +52,7 @@ use super::{
 	pages::{PageProxy, Tunnels},
 	profile,
 	proto::{self, ClientMsg, ServerMsg},
-	relay,
+	relay, relayless,
 	service::Service,
 	spec,
 };
@@ -168,8 +168,8 @@ pub enum ConnectError {
 	},
 	/// The host did not answer (name, network, timeout).
 	Unreachable(Unreachable),
-	/// The only way was the relay, which the setting keeps off.
-	RelayOff,
+	/// The only way was the relay, which may not be taken.
+	RelayClosed(relay::Closed),
 	/// The host answered with something unexpected.
 	Protocol(String),
 	/// The host's pinned key is a legacy Ed25519 one, accepted no longer
@@ -244,13 +244,13 @@ pub enum DenialStage {
 pub struct Unreachable {
 	/// The ways it went, in the order it took them (none: it failed before
 	/// dialing).
-	pub ways:      Vec<Way>,
+	pub ways:         Vec<Way>,
 	/// How long it waited, when it ran out of time.
-	pub timeout:   Option<Duration>,
+	pub timeout:      Option<Duration>,
 	/// What went wrong (the first way's, when several went unanswered).
-	pub why:       String,
-	/// A way through the relay was not taken: the setting keeps it off.
-	pub relay_off: bool,
+	pub why:          String,
+	/// Why the relay was no way to the host, when it was not.
+	pub relay_closed: Option<relay::Closed>,
 }
 
 /// A way to a host: every authority `known_hosts` pins to the host's key is
@@ -293,11 +293,7 @@ impl fmt::Display for ConnectError {
 				timeout.as_secs_f32()
 			),
 			Self::Unreachable(unreachable) => write!(f, "The host did not answer: {unreachable}"),
-			Self::RelayOff => write!(
-				f,
-				"The host did not answer: {}",
-				stencil_i18n::tr!("daemon.remote_relay.off_no_address")
-			),
+			Self::RelayClosed(closed) => write!(f, "The host did not answer: {closed}"),
 			Self::Protocol(why) => write!(f, "The host answered unexpectedly: {why}"),
 			Self::LegacyHost { authority } => write!(
 				f,
@@ -420,11 +416,17 @@ impl fmt::Display for Unreachable {
 			write!(
 				f,
 				" (UDP {noun} {ports} must reach the host and its replies come back; SSH and TCP \
-				 tunnels don't carry it. A host that only SSH reaches can be reached by its endpoint \
-				 id through the relay instead"
+				 tunnels don't carry it"
 			)?;
-			if self.relay_off {
-				f.write_str(", once Use Stencil's relay is on in Settings › Hosts")?;
+			// A host that uses no relay is not reached through one.
+			if self.relay_closed != Some(relay::Closed::Host) {
+				f.write_str(
+					". A host that only SSH reaches can be reached by its endpoint id through the \
+					 relay instead",
+				)?;
+				if self.relay_closed == Some(relay::Closed::Setting) {
+					f.write_str(", once Use Stencil's relay is on in Settings › Hosts")?;
+				}
 			}
 			f.write_str(")")?;
 		}
@@ -435,6 +437,9 @@ impl fmt::Display for Unreachable {
 				". A host running a Tern older than 0.9.9 must be updated there (`tern remote update` \
 				 on the host) or set up again from this machine",
 			)?;
+		}
+		if self.relay_closed == Some(relay::Closed::Host) {
+			write!(f, ". {}", relay::Closed::Host)?;
 		}
 		Ok(())
 	}
@@ -457,7 +462,12 @@ impl fmt::Display for Way {
 impl Unreachable {
 	/// No answer, for `why`, before the way is known.
 	fn new(why: impl fmt::Display) -> Self {
-		Self { ways: Vec::new(), timeout: None, why: why.to_string(), relay_off: false }
+		Self {
+			ways:         Vec::new(),
+			timeout:      None,
+			why:          why.to_string(),
+			relay_closed: None,
+		}
 	}
 }
 
@@ -518,27 +528,36 @@ pub fn trust(spec: &HostSpec, fingerprint: &str) -> io::Result<()> {
 	KnownHosts::at(path).trust(&spec.authority(), fingerprint)
 }
 
-/// Starts linking this process to the relay when `spec`'s host has a way
-/// through it.
+/// Holds the process's relay client for a dial to come ([`warm_relay`]).
+#[must_use = "the warm-up lasts while this is held"]
+pub struct RelayWarmth {
+	/// None when the dial will not use the relay.
+	_claim: Option<Arc<relay::Claim>>,
+}
+
+/// Starts the process's relay client ahead of dialing `spec`.
 ///
-/// A way through the relay is an endpoint id, or a key the `known_hosts` of
-/// `options` pins to one. The link comes up on a thread of its own, so it
-/// is up, or on its way, by the time a connection needs it. Returns at
-/// once; does nothing once the process is linked or linking.
-pub fn warm_relay(spec: &HostSpec, options: &Options) {
-	let (spec, known_hosts) = (spec.clone(), options.known_hosts.clone());
-	relay::warm(move || {
-		if spec.endpoint_id().is_some() {
-			return true;
-		}
+/// Only when a way to it goes through the relay, so the link to the relay is
+/// up, or on its way, by the time the dial needs it. Hold what it returns
+/// until that dial returns. Reads files.
+pub fn warm_relay(spec: &HostSpec, options: &Options) -> RelayWarmth {
+	let known_hosts = &options.known_hosts;
+	let mut hosts = if let Some(id) = spec.endpoint_id() {
+		vec![id]
+	} else {
 		let known = KnownHosts::at(known_hosts);
-		known.pinned(&spec.authority()).is_some_and(|key| {
-			known
-				.ways(&key)
-				.iter()
-				.any(|authority| spec::endpoint_id(authority).is_some())
-		})
-	});
+		known
+			.pinned(&spec.authority())
+			.map_or_else(Vec::new, |key| {
+				known
+					.ways(&key)
+					.iter()
+					.filter_map(|authority| spec::endpoint_id(authority))
+					.collect()
+			})
+	};
+	hosts.retain(|&id| relay::closed(known_hosts, id).is_none());
+	RelayWarmth { _claim: relay::warm(known_hosts, hosts) }
 }
 
 /// Connects to `spec` with [`Options::default`].
@@ -1186,6 +1205,8 @@ struct Dialer {
 	/// What direct lanes dial from: the IPv4 endpoint and the IPv6 one,
 	/// each made when a way first needs it.
 	endpoints: race::Dialer,
+	/// Keeps the process's relay client while this link may use it.
+	_claim:    Option<Arc<relay::Claim>>,
 }
 
 /// A way to the host, and what dialing it keeps between attempts.
@@ -1219,20 +1240,17 @@ enum Leg {
 #[derive(Default)]
 struct Progress {
 	/// The ways dialed so far, in order; only the winner's once one won.
-	tried:     Mutex<Vec<Way>>,
+	tried:   Mutex<Vec<Way>>,
 	/// The key signing now.
-	signing:   Mutex<Option<OfferedKey>>,
-	/// A way through the relay was not taken: the setting keeps it off.
-	relay_off: AtomicBool,
+	signing: Mutex<Option<OfferedKey>>,
+	/// Why the relay was no way to the host, when it was not.
+	closed:  Mutex<Option<relay::Closed>>,
 }
 
 /// What the lanes of one connection attempt share.
 struct Attempt<'a> {
 	/// The ways dialed so far ([`Progress::tried`]).
 	tried:       &'a Mutex<Vec<Way>>,
-	/// Where to say a way through the relay was not taken
-	/// ([`Progress::relay_off`]).
-	relay_off:   &'a AtomicBool,
 	/// The round trip direct handshakes start from: a reconnect's last
 	/// measured one ([`tls::client_transport`]).
 	rtt:         Option<Duration>,
@@ -1652,8 +1670,16 @@ impl Link {
 			lanes.push(Lane { spec: spec.clone(), leg, seen, remembered: None });
 		}
 		let (ways, raced, early) = layout_lanes(&lanes);
+		let relayed: Vec<NodeId> = lanes
+			.iter()
+			.filter_map(|lane| match lane.leg {
+				Leg::Relay(id, _) => Some(id),
+				Leg::Direct(_) => None,
+			})
+			.collect();
+		let claim = (!relayed.is_empty()).then(|| relay::claim(&self.options.known_hosts, relayed));
 		tracing::debug!(ways = lanes.len(), "remote dialer ready");
-		Ok(Dialer { lanes, ways, raced, early, endpoints: race::Dialer::new() })
+		Ok(Dialer { lanes, ways, raced, early, endpoints: race::Dialer::new(), _claim: claim })
 	}
 
 	/// Refreshes remembered direct lanes on `dialer` between reconnect
@@ -2069,9 +2095,9 @@ impl Link {
 		rtt: Option<Duration>,
 		mut hello: Option<&[u8]>,
 	) -> Result<Login, ConnectError> {
+		*progress.closed.lock() = relay::closed_to(&self.options.known_hosts, self.key.as_deref());
 		let attempt = Attempt {
 			tried: &progress.tried,
-			relay_off: &progress.relay_off,
 			rtt,
 			credentials: tokio::sync::OnceCell::new(),
 			interfaces: LazyLock::new(Interfaces::current),
@@ -2145,6 +2171,11 @@ impl Link {
 			authenticate(&conn, &mut send, &mut recv, &asked, &mut hello).await?;
 		// The host took the code: it is spent.
 		self.pair.lock().take();
+		// What the host says of its relay, of the key this connection proved.
+		if let Some(node) = conn.peer_node() {
+			let linked = service.as_ref().and_then(|service| service.relay);
+			relayless::heard(&relayless::beside(&self.options.known_hosts), node, linked);
+		}
 		let timing = Timing {
 			relay: *attempt.relay.lock(),
 			way,
@@ -2224,17 +2255,16 @@ impl Link {
 				};
 				(Way::Udp(addr), Some(addr), offers && network == Some(Network::Tailscale))
 			},
-			Leg::Relay(..) if !relay::allowed() => {
-				attempt.relay_off.store(true, Ordering::Relaxed);
-				return Err(ConnectError::RelayOff);
-			},
-			// Tailscale identities never reach a host through the relay.
-			Leg::Relay(..) if self.options.auth == Auth::Tailscale => {
-				return Err(ConnectError::NoCredentials(String::from(
-					"a host reached by endpoint id takes SSH keys, not Tailscale identities",
-				)));
-			},
-			Leg::Relay(..) => {
+			Leg::Relay(id, _) => {
+				if let Some(closed) = relay::closed(&self.options.known_hosts, *id) {
+					return Err(ConnectError::RelayClosed(closed));
+				}
+				// Tailscale identities never reach a host through the relay.
+				if self.options.auth == Auth::Tailscale {
+					return Err(ConnectError::NoCredentials(String::from(
+						"a host reached by endpoint id takes SSH keys, not Tailscale identities",
+					)));
+				}
 				let relay = relay::infra().relay.map(|target| target.url.to_string());
 				(Way::Relay { id: lane.spec.host.clone(), relay }, None, false)
 			},
@@ -2306,10 +2336,10 @@ impl Link {
 				// usual sign of UDP that does not get through.
 				let conn = connecting.await.map_err(|e| match e {
 					noq::ConnectionError::TimedOut => ConnectError::Unreachable(Unreachable {
-						ways:      Vec::new(),
-						timeout:   Some(self.options.timeout),
-						why:       e.to_string(),
-						relay_off: false,
+						ways:         Vec::new(),
+						timeout:      Some(self.options.timeout),
+						why:          e.to_string(),
+						relay_closed: None,
 					}),
 					e => unreachable(&e),
 				})?;
@@ -2388,10 +2418,10 @@ impl Link {
 	}
 
 	/// Forgets the direct address remembered for host `id` immediately in
-	/// memory and persists the removal off the loop, unless the relay is off:
-	/// the address may then be the only way back.
+	/// memory and persists the removal off the loop, unless the relay is no
+	/// way to the host: the address may then be the only way back.
 	fn forget(&self, id: NodeId) {
-		if relay::allowed() {
+		if relay::closed(&self.options.known_hosts, id).is_none() {
 			addresses::forget_in_background(&self.memo, id);
 		}
 	}
@@ -2475,20 +2505,21 @@ fn settle<T>(
 			Err(match signing {
 				Some(key) => ConnectError::Unsigned { key, timeout: deadline },
 				None => ConnectError::Unreachable(Unreachable {
-					ways:      Vec::new(),
-					timeout:   Some(deadline),
-					why:       String::from("timed out"),
-					relay_off: false,
+					ways:         Vec::new(),
+					timeout:      Some(deadline),
+					why:          String::from("timed out"),
+					relay_closed: None,
 				}),
 			})
 		})
 		.map_err(|error| {
 			let error = error.via(&progress.tried.lock());
 			match error {
-				ConnectError::Unreachable(unreachable) => ConnectError::Unreachable(Unreachable {
-					relay_off: progress.relay_off.load(Ordering::Relaxed),
-					..unreachable
-				}),
+				ConnectError::Unreachable(mut unreachable) => {
+					unreachable.relay_closed =
+						unreachable.relay_closed.or_else(|| *progress.closed.lock());
+					ConnectError::Unreachable(unreachable)
+				},
 				other => other,
 			}
 		})
@@ -2536,9 +2567,9 @@ fn failed(mut failures: Vec<ConnectError>) -> ConnectError {
 	}
 	// A relay lane that may not be taken says nothing another way's failure
 	// does not say better.
-	let off = |error: &ConnectError| matches!(error, ConnectError::RelayOff);
-	if !failures.iter().all(off) {
-		failures.retain(|error| !off(error));
+	let closed = |error: &ConnectError| matches!(error, ConnectError::RelayClosed(_));
+	if !failures.iter().all(closed) {
+		failures.retain(|error| !closed(error));
 	}
 	let mut unanswered = failures.iter().filter_map(|error| match error {
 		ConnectError::Unreachable(unreachable) if !unreachable.ways.is_empty() => Some(unreachable),
@@ -3296,10 +3327,10 @@ mod tests {
 		let relayed = Way::Relay { id: String::from("ab12"), relay: None };
 		let silent = |way: &Way| {
 			ConnectError::Unreachable(Unreachable {
-				ways:      vec![way.clone()],
-				timeout:   Some(Duration::from_secs(4)),
-				why:       String::from("timed out"),
-				relay_off: false,
+				ways:         vec![way.clone()],
+				timeout:      Some(Duration::from_secs(4)),
+				why:          String::from("timed out"),
+				relay_closed: None,
 			})
 		};
 		let none = ConnectError::NoCredentials(String::from("no keys"));

@@ -19,9 +19,10 @@
 //! A client or host from before the bound login still logs in with a
 //! current one.
 //!
-//! With the relay setting off neither side contacts the relay, and a running
-//! service follows the setting by starting again in place. What a relay saw is
-//! asserted on one of the test's own, which needs a process per test (nextest).
+//! With the relay setting off neither side contacts the relay, a running
+//! service follows the setting by starting again in place, and a client
+//! remembers which hosts use no relay. What a relay saw is asserted on one
+//! of the test's own, which needs a process per test (nextest).
 //!
 //! The system service (root: a real login with PAM, `utmpx` and the user's
 //! uid) has its own test, ignored by default because it needs root:
@@ -52,7 +53,7 @@ use tern::{
 		client::{Client, LinkState, Update},
 		identity::Method,
 		remote::{
-			Auth, ConnectError, HostSpec, Options, Unreachable, Way, connect_with, use_relay,
+			Auth, ConnectError, HostSpec, Options, Unreachable, Way, connect_with, pair, use_relay,
 			use_settings, warm_relay,
 		},
 		wire::Spawn,
@@ -849,6 +850,34 @@ fn eventually(what: &str, done: impl Fn() -> bool) {
 	}
 }
 
+/// Whether `dir`'s client remembers that host `id` uses no relay.
+fn marked(dir: &Path, id: &str) -> bool {
+	std::fs::read_to_string(dir.join("relayless_hosts"))
+		.is_ok_and(|marks| marks.lines().any(|line| line == id))
+}
+
+/// The pairing link of `server`, reached at its loopback address, its host
+/// using the relay or not.
+fn link_to(server: &Server, relay: bool) -> pair::Link {
+	pair::Link {
+		id: server
+			.endpoint_id
+			.parse::<HostSpec>()
+			.expect("an endpoint id")
+			.endpoint_id()
+			.expect("an endpoint id"),
+		fingerprint: server.fingerprint.clone(),
+		name: String::from("host"),
+		user: stencil_os::user::Account::current()
+			.expect("an account")
+			.name,
+		secret: String::new(),
+		expires: None,
+		addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], server.port))],
+		relay,
+	}
+}
+
 /// A UDP forwarder on loopback to port `to` that drops everything until
 /// opened: a direct way to a host that answers only from then on.
 fn gated(to: u16) -> (u16, Arc<AtomicBool>) {
@@ -954,8 +983,9 @@ fn trap() -> (String, Arc<parking_lot::Mutex<Vec<String>>>) {
 
 /// A running service whose setting changes starts again in place, to use the
 /// relay as the setting says now; its client comes back directly each time,
-/// its pane running. A switch turned back at once restarts nothing, and a
-/// burst of writes restarts it once.
+/// its pane running, and remembers whether the host uses a relay. A switch
+/// turned back at once restarts nothing, and a burst of writes restarts it
+/// once.
 #[test]
 fn a_running_service_follows_its_relay_setting() {
 	let (_tmp, dir) = scratch();
@@ -984,6 +1014,7 @@ fn a_running_service_follows_its_relay_setting() {
 		connect_with(&direct, &options(&dir, &dir.join("id_me"))).expect("logs in");
 	let pane = welcome.ids + 1;
 	let mut term = answering_pane(&client, pane, &dir);
+	assert!(marked(&dir, &server.endpoint_id));
 	assert!(asked.lock().is_empty(), "{:?}", asked.lock());
 
 	set_relay(&settings, true);
@@ -1001,10 +1032,12 @@ fn a_running_service_follows_its_relay_setting() {
 			.any(|line| line.starts_with("CONNECT my.omp.sh:443"))
 	});
 	comes_back_with_its_pane(&client, pane, &mut term, "on");
+	eventually("the client hearing it", || !marked(&dir, &server.endpoint_id));
 
 	set_relay(&settings, false);
 	assert_eq!(server.started_again()["relay"], serde_json::Value::Null);
 	comes_back_with_its_pane(&client, pane, &mut term, "off");
+	eventually("the client hearing it", || marked(&dir, &server.endpoint_id));
 
 	let restarts = |server: &Server| {
 		let log = server.log.lock();
@@ -1072,16 +1105,163 @@ fn a_client_turning_the_setting_off_drops_its_relay_link_and_goes_direct() {
 	assert_eq!(relay.relay.links(), 1);
 
 	set_relay(&relay.settings, true);
-	warm_relay(&spec, &opts);
+	let _warm = warm_relay(&spec, &opts);
 	eventually("the client linking again", || relay.relay.links() == 2);
 	client.detach();
 }
 
-/// With the setting off, an endpoint id with no way but the relay says so,
-/// and a remembered direct address, the only way back then, outlives a failed
+/// The client's relay link, warmed for a host not yet known to use none,
+/// ends with the login that says so, and stays ended; the live direct
+/// connection stays.
+#[test]
+fn learning_that_the_only_host_uses_no_relay_ends_the_link_to_it() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let relay = own_relay(&dir);
+	let server = serve(&dir, 0);
+	let direct = pinned(&dir, &server, None);
+	let by_id: HostSpec = server.endpoint_id.parse().expect("an endpoint id");
+	KnownHosts::at(dir.join("known_hosts"))
+		.trust(&by_id.authority(), &server.fingerprint)
+		.expect("pin");
+	let opts = options(&dir, &dir.join("id_me"));
+	let _warm = warm_relay(&by_id, &opts);
+	eventually("the warmed link", || relay.relay.links() == 1);
+	let (client, welcome) = connect_with(&direct, &opts).expect("logs in directly");
+	eventually("the link ending", || relay.relay.links() == 0);
+	let accepted = relay.relay.accepted();
+	// A link that lived is redialed at once, then after a second or so.
+	thread::sleep(Duration::from_secs(3));
+	assert_eq!((relay.relay.accepted(), relay.relay.links()), (accepted, 0));
+	let _term = answering_pane(&client, welcome.ids + 1, &dir);
+	client.detach();
+}
+
+/// The client's relay link stays while one linked host uses the relay, and
+/// ends with that host's link.
+#[test]
+fn the_relay_link_lives_while_a_link_may_use_the_relay() {
+	let (_tmp, dir) = scratch();
+	let (_other_tmp, other) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	authorize(&other, &[&me]);
+	let relay = own_relay(&dir);
+	let relayed = serve_env(&other, 0, &["--relay", &relay.url], &[]);
+	relayed.logged("its relay link up", |l| l.contains("relay link up"));
+	let opts = options(&dir, &dir.join("id_me"));
+	let by_id: HostSpec = relayed.endpoint_id.parse().expect("an endpoint id");
+	let (through, welcome) = connect_with(&by_id, &opts).expect("logs in through the relay");
+	let pane = welcome.ids + 1;
+	let mut term = answering_pane(&through, pane, &other);
+
+	let lan = serve(&dir, 0);
+	let direct = pinned(&dir, &lan, None);
+	KnownHosts::at(dir.join("known_hosts"))
+		.trust(
+			&lan
+				.endpoint_id
+				.parse::<HostSpec>()
+				.expect("an id")
+				.authority(),
+			&lan.fingerprint,
+		)
+		.expect("pin");
+	let (client, _) = connect_with(&direct, &opts).expect("logs in directly");
+	assert!(marked(&dir, &lan.endpoint_id));
+	thread::sleep(Duration::from_secs(2));
+	assert_eq!(relay.relay.links(), 2, "the relayed host's link and this client's");
+	term.write(b"still\r");
+	wait_for(&mut term, "the relayed pane", |t| t.contains("got still"));
+
+	drop(term);
+	through.detach();
+	eventually("the link ending", || relay.relay.links() == 1);
+	client.detach();
+}
+
+/// A host marked as using no relay is never contacted through it: pairing,
+/// warming, reconnecting and a later process all go directly.
+#[test]
+fn a_host_that_uses_no_relay_is_never_sought_on_it() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let relay = own_relay(&dir);
+	let mut server = serve(&dir, 0);
+	let link = link_to(&server, false);
+	link.remember(&dir.join("known_hosts"));
+	assert!(marked(&dir, &server.endpoint_id), "marked before the first dial");
+	let opts = options(&dir, &dir.join("id_me"));
+	let _warm = warm_relay(&link.spec(), &opts);
+	let (client, welcome) = connect_with(&link.spec(), &opts).expect("logs in directly");
+	let pane = welcome.ids + 1;
+	let mut term = answering_pane(&client, pane, &dir);
+
+	let port = server.port;
+	stencil_os::process::signal(server.child.id(), stencil_os::process::Signal::Terminate)
+		.expect("the service is asked to stop");
+	server.child.wait().expect("the service stops");
+	wait_update(&client, "the link noticing", |u| {
+		matches!(u, Update::Link(LinkState::Reconnecting { .. }))
+	});
+	drop(server);
+	let server = serve(&dir, port);
+	comes_back_with_its_pane(&client, pane, &mut term, "again");
+	client.detach();
+
+	let (_later_tmp, later) = scratch();
+	for file in ["known_hosts", "relayless_hosts", "id_me"] {
+		std::fs::copy(dir.join(file), later.join(file)).expect("copy");
+	}
+	let opts = options(&later, &later.join("id_me"));
+	let _warm = warm_relay(&link.spec(), &opts);
+	let (client, _) = connect_with(&link.spec(), &opts).expect("logs in directly");
+	client.detach();
+	assert_eq!(relay.relay.accepted(), 0, "the client never contacted the relay");
+	// The same warm-up for a host not marked does reach it.
+	let other: HostSpec = NodeId::from_seed(&[9; 32])
+		.to_string()
+		.parse()
+		.expect("an id");
+	let _warm = warm_relay(&other, &opts);
+	eventually("the relay hearing of an unmarked host", || relay.relay.accepted() > 0);
+	drop(server);
+}
+
+/// What a host says on acceptance marks and clears it, and so does a
+/// scanned link.
+#[test]
+fn an_acceptance_and_a_scanned_link_mark_and_clear_a_host() {
+	let (_tmp, dir) = scratch();
+	let me = key(&dir.join("id_me"));
+	authorize(&dir, &[&me]);
+	let relay = own_relay(&dir);
+	let server = serve_env(&dir, 0, &["--relay", &relay.url], &[]);
+	let direct = pinned(&dir, &server, None);
+	let opts = options(&dir, &dir.join("id_me"));
+	link_to(&server, false).remember(&dir.join("known_hosts"));
+	assert!(marked(&dir, &server.endpoint_id));
+	link_to(&server, true).remember(&dir.join("known_hosts"));
+	assert!(!marked(&dir, &server.endpoint_id), "a link without the field clears");
+	link_to(&server, false).remember(&dir.join("known_hosts"));
+	let (client, _) = connect_with(&direct, &opts).expect("logs in");
+	client.detach();
+	assert!(!marked(&dir, &server.endpoint_id), "the host says it has a relay");
+	let port = server.port;
+	drop(server);
+	let server = serve(&dir, port);
+	let (client, _) = connect_with(&direct, &opts).expect("logs in");
+	client.detach();
+	assert!(marked(&dir, &server.endpoint_id), "the host says it has none");
+}
+
+/// An endpoint id with no way but the relay says which side closed it, and a
+/// remembered direct address, the only way back then, outlives a failed
 /// dial.
 #[test]
-fn a_host_with_no_way_but_the_relay_says_it_is_off_and_keeps_its_address() {
+fn a_host_with_no_way_but_a_closed_relay_says_so_and_keeps_its_address() {
 	let (_tmp, dir) = scratch();
 	key(&dir.join("id_me"));
 	let relay = own_relay(&dir);
@@ -1095,18 +1275,32 @@ fn a_host_with_no_way_but_the_relay_says_it_is_off_and_keeps_its_address() {
 	let said = why(&opts);
 	assert!(said.contains("the relay is off in Settings"), "{said}");
 	assert!(said.contains("no direct address"), "{said}");
+	set_relay(&relay.settings, true);
+
+	std::fs::write(dir.join("relayless_hosts"), format!("{id}\n")).expect("marks");
+	let said = why(&opts);
+	assert!(said.contains("this host uses no relay"), "{said}");
 
 	// A client of its own: a process reads each address memo once. TEST-NET-1:
 	// datagrams to it go nowhere.
 	let (_later_tmp, later) = scratch();
 	let stale = "192.0.2.1:9";
+	std::fs::write(later.join("relayless_hosts"), format!("{id}\n")).expect("marks");
 	std::fs::write(later.join("direct_addresses"), format!("{id} {stale}\n")).expect("remembered");
 	let mut opts = options(&later, &dir.join("id_me"));
 	opts.timeout = Duration::from_secs(2);
 	let said = why(&opts);
 	assert!(said.contains("over UDP to 192.0.2.1:9"), "{said}");
-	// The relay is the other way there, and the message says why it is not
-	// taken.
+	assert!(said.contains("this host uses no relay"), "{said}");
+	assert!(!said.contains("through the relay instead"), "{said}");
+	// With the setting off and no mark, the relay is the other way there, and
+	// the message says why it is not taken.
+	let (_off_tmp, off) = scratch();
+	std::fs::write(off.join("direct_addresses"), format!("{id} {stale}\n")).expect("remembered");
+	let mut off_opts = options(&off, &dir.join("id_me"));
+	off_opts.timeout = Duration::from_secs(2);
+	set_relay(&relay.settings, false);
+	let said = why(&off_opts);
 	assert!(said.contains("Use Stencil's relay is on in Settings › Hosts"), "{said}");
 	thread::sleep(Duration::from_millis(200));
 	let memo = std::fs::read_to_string(later.join("direct_addresses")).expect("memo");

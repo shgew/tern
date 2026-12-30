@@ -1,0 +1,5 @@
+# The pairing question a link the system opens asks, of a computer that uses no relay: it says the
+# phone reaches it only on its network or a VPN.
+ready
+remote pair-link you@studio no-relay
+shot pair-alert-relay-off

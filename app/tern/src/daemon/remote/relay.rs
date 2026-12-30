@@ -6,12 +6,17 @@
 //! It uses Tern's relay ([`default_infra`]) unless a test hook
 //! ([`use_relay`]) says otherwise.
 //!
-//! [`Settings::relay`](crate::settings::Settings::relay) ([`allowed`]) says
-//! whether this machine may use a relay at all. Off, [`infra`] names none, so
-//! no client is made, warmed or probed; one already made stops, its
-//! connections closing so their links reconnect by direct ways. No STUN
-//! server or router is asked either: only that client and a relayed service
-//! ask them.
+//! Whether this machine may use a relay at all is decided here: by
+//! [`Settings::relay`](crate::settings::Settings::relay) ([`allowed`]) and,
+//! per host, by what the host said of itself ([`closed`], [`relayless`]).
+//! Off, [`infra`] names no relay, so no client is made, warmed or probed; one
+//! already made stops, its connections closing so their links reconnect by
+//! direct ways. No STUN server or router is asked either: only that client and
+//! a relayed service ask them.
+//!
+//! A client's relay link is shared and lives only while a link in the process
+//! may still use the relay ([`Claim`]): once every host it claims for says it
+//! uses none, or those links end, it stops.
 //!
 //! A running client or service learns of a change without polling
 //! ([`changed_from`]): from a watch on `settings.json` (macOS, Linux and
@@ -28,13 +33,12 @@
 //! The client is made on first use, or ahead of it ([`warm`]) as soon as
 //! the app knows it will dial a host through the relay.
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use std::sync::Arc;
 use std::{
+	fmt,
 	path::{Path, PathBuf},
 	sync::{
-		LazyLock,
-		atomic::{AtomicBool, Ordering},
+		Arc, LazyLock, Weak,
+		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -51,7 +55,7 @@ use stencil_net::{
 use tokio::sync::watch;
 use ureq::http::HeaderValue;
 
-use super::addresses;
+use super::{addresses, relayless};
 use crate::settings::Settings;
 
 /// A client process's relayed endpoint, its link and the runtime they
@@ -69,6 +73,8 @@ pub(super) struct Client {
 	/// The relay and the proxy it is reached through.
 	#[cfg_attr(not(desktop), expect(dead_code, reason = "only the desktop doctor reads it"))]
 	pub infra:   Infra,
+	/// Which of the process's clients this is.
+	serial:      u64,
 }
 
 #[cfg(desktop)]
@@ -103,8 +109,11 @@ pub(super) enum DialError {
 	Stopped,
 }
 
-/// The process's client, once made, while the setting allows one.
+/// The process's client, once made, while one is wanted.
 static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
+
+/// Numbers the clients made.
+static CLIENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Tern's relay: the node route (`/node`) of the omp relay service (the
 /// platform repo's `apps/relay`). Until that route is deployed, a node on
@@ -126,11 +135,53 @@ static CHANGED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::Sender::ne
 /// directory, when the test hook ([`use_settings`]) names one.
 static SETTINGS: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Why this process may not go through the relay to a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+	/// [`Settings::relay`](crate::settings::Settings::relay) is off here.
+	Setting,
+	/// The host uses no relay.
+	Host,
+}
+
+impl fmt::Display for Closed {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(&match self {
+			Self::Setting => stencil_i18n::tr!("daemon.remote_relay.off_no_address"),
+			Self::Host => stencil_i18n::tr!("daemon.remote_relay.host_without_relay"),
+		})
+	}
+}
+
 /// [`Settings::relay`](crate::settings::Settings::relay) as the file has it
 /// now; a save still queued counts once written ([`settings_changed`]).
 pub(super) fn allowed() -> bool {
 	let dir = SETTINGS.lock().clone().or_else(crate::settings::config_dir);
 	dir.is_none_or(|dir| Settings::saved_relay_in(&dir))
+}
+
+/// Why the relay is no way to the host whose endpoint id is `id`, when it is
+/// not: the host uses none (as `known_hosts`'s neighbor remembers), else the
+/// setting is off here. Blocks.
+pub(super) fn closed(known_hosts: &Path, id: NodeId) -> Option<Closed> {
+	if relayless::marked(&relayless::beside(known_hosts), id) {
+		Some(Closed::Host)
+	} else {
+		(!allowed()).then_some(Closed::Setting)
+	}
+}
+
+/// [`closed`] for the host whose key has `fingerprint` (`None`: not pinned
+/// yet).
+pub(super) fn closed_to(known_hosts: &Path, fingerprint: Option<&str>) -> Option<Closed> {
+	let marked = fingerprint.is_some_and(|fingerprint| {
+		relayless::marked_key(&relayless::beside(known_hosts), fingerprint)
+	});
+	if marked {
+		Some(Closed::Host)
+	} else {
+		(!allowed()).then_some(Closed::Setting)
+	}
 }
 
 /// The relay `--relay value` names: none for `none`.
@@ -156,6 +207,30 @@ pub(super) fn of_installed(value: &str, ca: Option<&Path>) -> Infra {
 		target.ca = super::serve::relay_ca(ca).ok();
 	}
 	infra
+}
+
+/// A service whose `--relay` names a relay while its user's setting is off.
+#[cfg(desktop)]
+#[derive(Debug, thiserror::Error)]
+#[error("{}", stencil_i18n::tr!("daemon.remote_serve.relay_off"))]
+pub(super) struct Refused;
+
+/// What relay a `tern remote serve` given `--relay asked` (`None`: not
+/// given) uses, its setting `allowed` or not (the system service's always
+/// is: it does not read it). `None`: the setting holds it off, so it asks
+/// no STUN server or router either.
+///
+/// # Errors
+/// Its arguments name a relay the setting refuses.
+#[cfg(desktop)]
+pub(super) fn of_service(allowed: bool, asked: Option<Infra>) -> Result<Option<Infra>, Refused> {
+	if allowed {
+		Ok(Some(asked.unwrap_or_else(default_infra)))
+	} else if asked.is_some_and(|infra| infra.relay.is_some()) {
+		Err(Refused)
+	} else {
+		Ok(None)
+	}
 }
 
 /// The settings may have changed: this process saved or reloaded them, or
@@ -292,34 +367,67 @@ pub(super) fn default_infra() -> Infra {
 /// What the test hook ([`use_relay`]) puts in place of Tern's relay.
 static OVERRIDE: Mutex<Option<Infra>> = Mutex::new(None);
 
-/// A thread is making the client ahead of its first use ([`warm`]).
-static WARMING: AtomicBool = AtomicBool::new(false);
+/// A link's say that it may reach these hosts through the relay. The
+/// process's client lives while some claim names a host that uses the relay,
+/// and stops with the last: a client kept beyond that would hold a link to the
+/// relay, redialing it, for nothing.
+#[derive(Debug)]
+pub(super) struct Claim {
+	/// What `known_hosts` the hosts' marks ([`relayless`]) are beside.
+	known_hosts: PathBuf,
+	/// The hosts, by endpoint id.
+	hosts:       Vec<NodeId>,
+}
 
-/// Starts making the process's [`client`] on a thread of its own when
-/// `needed` (asked on that thread) says a dial will want it, so the link to
-/// the relay is up, or on its way, by the time the dial needs it. Returns
-/// at once; does nothing when the client is made, being made, or being
-/// warmed already.
-pub(super) fn warm(needed: impl FnOnce() -> bool + Send + 'static) {
-	// Locked: a dial is making it now.
-	if !CLIENT.try_lock().is_some_and(|slot| slot.is_none()) {
-		return;
+/// Every claim made; the dropped ones are swept by [`wanted`].
+static CLAIMS: Mutex<Vec<Weak<Claim>>> = Mutex::new(Vec::new());
+
+/// Claims the client for `hosts`, whose marks are beside `known_hosts`, until
+/// the claim is dropped.
+pub(super) fn claim(known_hosts: &Path, hosts: Vec<NodeId>) -> Arc<Claim> {
+	let claim = Arc::new(Claim { known_hosts: known_hosts.to_path_buf(), hosts });
+	CLAIMS.lock().push(Arc::downgrade(&claim));
+	claim
+}
+
+impl Drop for Claim {
+	fn drop(&mut self) {
+		settings_changed();
 	}
-	if WARMING.swap(true, Ordering::AcqRel) {
-		return;
+}
+
+/// Whether some claim names a host that may still use the relay. Blocks.
+fn wanted() -> bool {
+	let claims: Vec<Arc<Claim>> = {
+		let mut claims = CLAIMS.lock();
+		claims.retain(|claim| claim.strong_count() > 0);
+		claims.iter().filter_map(Weak::upgrade).collect()
+	};
+	claims.iter().any(|claim| {
+		let marks = relayless::beside(&claim.known_hosts);
+		claim.hosts.iter().any(|id| !relayless::marked(&marks, *id))
+	})
+}
+
+/// Claims the client for a dial to come to `hosts` (none: nothing to do),
+/// whose marks are beside `known_hosts`, and starts making it on a thread of
+/// its own, so the link to the relay is up, or on its way, by the time the
+/// dial needs it. The caller holds the claim until that dial returns.
+pub(super) fn warm(known_hosts: &Path, hosts: Vec<NodeId>) -> Option<Arc<Claim>> {
+	if hosts.is_empty() {
+		return None;
 	}
+	let claim = claim(known_hosts, hosts);
 	let spawned =
-		stencil_thread::Builder::new("tern-relay-warm", stencil_thread::Qos::User).spawn(move || {
-			if needed()
-				&& let Err(error) = client()
-			{
+		stencil_thread::Builder::new("tern-relay-warm", stencil_thread::Qos::User).spawn(|| {
+			if let Err(error) = client() {
 				tracing::debug!(error = %error, "cannot warm the relay client");
 			}
-			WARMING.store(false, Ordering::Release);
 		});
-	if spawned.is_err() {
-		WARMING.store(false, Ordering::Release);
+	if let Err(error) = spawned {
+		tracing::debug!(error = %error, "cannot warm the relay client");
 	}
+	Some(claim)
 }
 
 /// The relay this process dials through and how it reaches it: Tern's, or
@@ -339,7 +447,9 @@ pub(super) fn user_agent() -> HeaderValue {
 /// The process's client: made on first use (a fresh identity, no server
 /// role), on a thread and runtime of its own; later links and reconnects
 /// share it. Turning the setting off stops it, closing its connections; the
-/// next call once it is on makes another. Blocks until it is bound.
+/// last [`Claim`] on a host that uses the relay going away stops it too, its
+/// live connections staying up. The next call after either makes another.
+/// Blocks until it is bound. Whoever calls holds a claim.
 ///
 /// # Errors
 /// When it cannot be made (tried again next time), or no relay is
@@ -385,24 +495,52 @@ pub(super) fn client() -> Result<Client, String> {
 				};
 				let (punch::Bound { endpoint, direct, punch, .. }, link) = bound;
 				tracing::info!("relay client started");
-				let _ = tx.send(Ok(Client {
+				let serial = CLIENTS.fetch_add(1, Ordering::Relaxed);
+				// Looked at once, then at every change.
+				let mut changes = CHANGED.subscribe();
+				changes.mark_changed();
+				let client = Client {
 					runtime: tokio::runtime::Handle::current(),
 					link: link.clone(),
 					direct,
 					punch: punch.clone(),
 					infra,
-				}));
-				changed_from(true).await;
+					serial,
+				};
+				let _ = tx.send(Ok(client));
+				let ours = |client: &mut Client| client.serial == serial;
+				let unwanted = async {
+					while changes.changed().await.is_ok() {
+						// Locked while looking: a claim made meanwhile is
+						// seen, or its dial finds no client and makes one.
+						let mut slot = CLIENT.lock();
+						if !wanted() {
+							slot.take_if(ours);
+							return;
+						}
+					}
+					std::future::pending::<()>().await;
+				};
+				let off = tokio::select! {
+					() = changed_from(true) => true,
+					() = unwanted => false,
+				};
 				// The link goes first, so nothing more is said to the relay.
-				// The slot is this client's: only its thread empties it.
-				*CLIENT.lock() = None;
+				CLIENT.lock().take_if(ours);
 				link.stop();
 				punch.stop();
-				// The connections made here close, and their links reconnect by
-				// their direct ways.
-				tracing::info!("relay client stopped: the relay is off");
-				endpoint.close(noq::VarInt::from_u32(0), b"relay off");
-				let _ = tokio::time::timeout(CLOSE_WAIT, endpoint.wait_idle()).await;
+				if off {
+					// The connections made here close, and their links
+					// reconnect by their direct ways.
+					tracing::info!("relay client stopped: the relay is off");
+					endpoint.close(noq::VarInt::from_u32(0), b"relay off");
+					let _ = tokio::time::timeout(CLOSE_WAIT, endpoint.wait_idle()).await;
+				} else {
+					// A connection that moved to a direct path stays up until
+					// its link is done with it.
+					tracing::info!("relay client stopped: no host uses the relay");
+					endpoint.wait_idle().await;
+				}
 			});
 		})
 		.map_err(|e| e.to_string())?;

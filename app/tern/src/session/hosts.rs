@@ -1596,16 +1596,8 @@ impl Session {
 				None => self.register_host(spec, Some(link.name.clone()), Some(Show::Saved)),
 			};
 		}
-		// Every way pinned to the key is one connecting tries.
-		let mut pins = vec![spec.authority()];
-		pins.extend(link.addr_specs().map(|s| s.authority()));
 		if let Some(path) = remote::known_hosts_path() {
-			let known = stencil_net::pins::KnownHosts::at(path);
-			for authority in &pins {
-				if let Err(error) = known.trust(authority, &link.fingerprint) {
-					tracing::warn!(error = %error, "cannot pin the paired host's key");
-				}
-			}
+			link.remember(&path);
 		}
 		let id = match found {
 			Some(id) => id,
@@ -2079,21 +2071,21 @@ impl Session {
 		let tx = self.daemon.attempts.tx.clone();
 		let wake = self.wakes.wake.clone();
 		let options = remote::Options { window: window.unwrap_or(own), ..remote::Options::default() };
-		// A host through the relay: the link to it comes up while the
-		// connection gets ready (at launch, for every restored host).
-		remote::warm_relay(&spec, &options);
 		#[cfg(hosts)]
 		let secrets = stencil_secrets::secrets();
 		let spawned =
 			stencil_thread::Builder::new("tern-connect", stencil_thread::Qos::User).spawn(move || {
 				let _span = tracing::debug_span!("remote_handshake", host = id).entered();
+				// The link to the relay, for a host through it, comes up while the
+				// connection gets ready (at launch, for every restored host).
+				let _warm = remote::warm_relay(&spec, &options);
 				#[cfg_attr(
 					not(hosts),
 					expect(unused_mut, reason = "only hosts resume a cloud machine")
 				)]
 				let mut result = remote::connect_with(&spec, &options);
 				#[cfg(hosts)]
-				if matches!(&result, Err(ConnectError::Unreachable(_) | ConnectError::RelayOff)) {
+				if matches!(&result, Err(ConnectError::Unreachable(_) | ConnectError::RelayClosed(_))) {
 					match resume_cloud(
 						&spec.to_string(),
 						secrets,

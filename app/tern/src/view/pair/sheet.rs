@@ -10,15 +10,16 @@
 //! its link ([`Link`]) as a QR code: dark modules on a white card with a
 //! quiet zone in both themes (phones read no inverted codes), drawn by a
 //! painter on whole device pixels. Under it the host's name and a
-//! countdown to the code's expiry (and, with the relay setting off, where
-//! the phone has to be); New code replaces it (the old one is
+//! countdown to the code's expiry (and, when the code's host uses no relay,
+//! where the phone has to be); New code replaces it (the old one is
 //! withdrawn), Close or Esc withdraws it. Every second while it shows, the
 //! sheet looks at the offers file: once the phone used the code, the sheet
 //! turns into "Connected" with a check and closes a beat later.
 //!
 //! Headless windows never touch the service or the files: their code is a
 //! fixed one (a fixed host key, secret and expiry, the countdown counted in
-//! the harness's time), so its screenshot is stable.
+//! the harness's time; whether it uses the relay follows the window's
+//! setting), so its screenshot is stable.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -219,7 +220,7 @@ pub fn open(app: &mut Tern) {
 		mount_dialog(app);
 	}
 	if app.session.is_ephemeral() {
-		show(app, headless_code());
+		show(app, headless_code(app.session.settings.relay));
 	} else {
 		app.desktop.pair.phase = Phase::Preparing;
 		start(app, Job::Check);
@@ -288,7 +289,7 @@ fn renew(app: &mut Tern) {
 		withdraw(&code);
 	}
 	if app.session.is_ephemeral() {
-		show(app, headless_code());
+		show(app, headless_code(app.session.settings.relay));
 	} else {
 		app.desktop.pair.phase = Phase::Preparing;
 		start(app, Job::Renew);
@@ -352,8 +353,9 @@ fn mint(dir: PathBuf) -> Result<Code, String> {
 	Ok(Code { link, offer: offer.id, expires: offer.expires, dir: Some(dir), qr })
 }
 
-/// A headless window's code: a fixed host, user, secret and expiry.
-fn headless_code() -> Code {
+/// A headless window's code: a fixed host, user, secret and expiry, over
+/// `relay` or not.
+fn headless_code(relay: bool) -> Code {
 	let (id, fingerprint) = pair::sample_host();
 	let link = Link {
 		id,
@@ -363,6 +365,7 @@ fn headless_code() -> Code {
 		secret: URL_SAFE_NO_PAD.encode([42; SECRET_LEN]),
 		expires: None,
 		addrs: vec![std::net::SocketAddr::from(([100, 101, 102, 103], 8376))],
+		relay,
 	};
 	let qr = Arc::new(Qr::encode(&link.to_url()).unwrap_or(Qr { size: 0, dark: Vec::new() }));
 	Code { link, offer: String::from("00000000"), expires: HEADLESS_NOW + LIFETIME, dir: None, qr }
@@ -528,7 +531,6 @@ fn off_text() -> String {
 /// Patches the dialog's body. The card owns its countdown or delayed
 /// dismissal, so neither can survive the dialog that displayed the offer.
 fn present(app: &mut Tern, focus: bool) {
-	let relay_off = !app.session.settings.relay;
 	let sheet = &app.desktop.pair;
 	let Some(dialog) = sheet.dialog else {
 		return;
@@ -605,7 +607,7 @@ fn present(app: &mut Tern, focus: bool) {
 						<span class="grow"/>
 						<span class="tn-pq-left" class:gone={*phase == Phase::Expired}>{remaining}</span>
 					</div>
-					if relay_off && code.is_some() {
+					if code.is_some_and(|code| !code.link.relay) {
 						<div class="tn-pq-note">{stencil_i18n::tr!("files_carly.pair_sheet.relay_off")}</div>
 					}
 					<div class="tn-pq-note">{stencil_i18n::tr!("files_carly.pair_sheet.no_tern_on_your_phone_yet_get_it_at_build_stencil_so_te")}</div>

@@ -25,6 +25,7 @@
 use std::{
 	fmt::{self, Write as _},
 	net::{SocketAddr, ToSocketAddrs as _},
+	path::Path,
 	process::ExitCode,
 	sync::Arc,
 	time::Duration,
@@ -42,7 +43,7 @@ use stencil_net::{
 	tls::{self, Presented},
 };
 
-use super::{ConnectError, DenialStage, HostSpec, Options, client, profile, spec};
+use super::{ConnectError, DenialStage, HostSpec, Options, client, profile, relay, spec};
 
 /// How long UDP gets to answer.
 const UDP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -251,7 +252,12 @@ fn client_main(target: &str, punch: bool) -> ExitCode {
 			let answer = runtime.block_on(udp(addr, trusted));
 			let presented = answer.as_ref().ok();
 			let id = known_id(&known, &spec, presented.map(|answer| answer.fingerprint.as_str()));
-			report.add(udp_check(&spec, addr, network, &answer, id.as_deref()));
+			let pinned = known.pinned(&spec.authority());
+			let fingerprint = presented
+				.map(|answer| answer.fingerprint.as_str())
+				.or(pinned.as_deref());
+			let relay = relay::closed_to(&Options::default().known_hosts, fingerprint).is_none();
+			report.add(udp_check(&spec, addr, network, &answer, id.as_deref(), relay));
 			answer.ok().map(|answer| answer.fingerprint)
 		},
 		(None, None) => {
@@ -263,7 +269,17 @@ fn client_main(target: &str, punch: bool) -> ExitCode {
 		Some(_) => Some(spec.host.clone()),
 		None => known_id(&known, &spec, seen.as_deref()),
 	};
-	relay_checks(&runtime, id.as_deref(), by_id.is_some(), punch, &mut report);
+	let known_hosts = Options::default().known_hosts;
+	let fingerprint = seen.clone().or_else(|| known.pinned(&spec.authority()));
+	relay_checks(
+		&runtime,
+		id.as_deref(),
+		fingerprint.as_deref(),
+		&known_hosts,
+		by_id.is_some(),
+		punch,
+		&mut report,
+	);
 	let trusted = report.add(host_key_check(&spec, &known, seen.as_deref())) == Status::Ok;
 	if trusted {
 		let (auth, direct) = auth_check(&spec, by_id.is_some());
@@ -521,16 +537,19 @@ async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<Answer, String> {
 }
 
 /// The UDP check's line: `answer` is [`udp`]'s from `addr`, reached over
-/// `network`; `id` the host's endpoint id if known.
+/// `network`; `id` the host's endpoint id if known. The fix names the relay
+/// only when it is a way to the host (`relay`).
 fn udp_check(
 	spec: &HostSpec,
 	addr: SocketAddr,
 	network: Option<Network>,
 	answer: &Result<Answer, String>,
 	id: Option<&str>,
+	relay: bool,
 ) -> Check {
 	let port = addr.port();
 	let instead = match id {
+		_ if !relay => stencil_i18n::tr!("daemon.remote_doctor.reach_on_its_network").into_owned(),
 		Some(id) => stencil_i18n::tr!(
 			"daemon.remote_doctor.reach_endpoint_id_through_relay_instead",
 			value_1 =
@@ -608,31 +627,42 @@ fn known_id(known: &KnownHosts, spec: &HostSpec, seen: Option<&str>) -> Option<S
 /// linked to it. Either failing fails the run when the host is reached by
 /// endpoint id (`needed`), through the relay; else they warn. With
 /// `punch`, also probes every way of punching a direct path to the host.
-/// With the relay setting off, skips both without contacting it.
+/// Where the relay is no way to the host (the setting off here, or a host
+/// `known_hosts`'s neighbor says uses none), skips both without contacting
+/// it. A host known by no endpoint id is told by its key's `fingerprint`.
 fn relay_checks(
 	runtime: &tokio::runtime::Runtime,
 	id: Option<&str>,
+	fingerprint: Option<&str>,
+	known_hosts: &Path,
 	needed: bool,
 	punch: bool,
 	report: &mut Report,
 ) {
-	if !super::relay::allowed() {
-		let why = stencil_i18n::tr!("daemon.remote_doctor.relay_off");
+	let peer = id.and_then(|id| Some((id, spec::endpoint_id(id)?)));
+	let theirs = peer.map(|(_, peer)| peer.fingerprint());
+	let closed = relay::closed_to(known_hosts, theirs.as_deref().or(fingerprint));
+	if let Some(closed) = closed {
+		let why = match closed {
+			relay::Closed::Setting => stencil_i18n::tr!("daemon.remote_doctor.relay_off"),
+			relay::Closed::Host => stencil_i18n::tr!("daemon.remote_doctor.host_without_relay"),
+		};
 		report.add(Check::skip("relay", why.clone()));
 		report.add(Check::skip("linked", why));
 		return;
 	}
-	let infra = super::relay::infra();
+	let infra = relay::infra();
 	let probed = runtime.block_on(diag::probe_relay(&infra, RELAY_TIMEOUT));
 	report.add(relay_check(&infra, &probed, needed));
-	let Some((id, peer)) = id.and_then(|id| Some((id, spec::endpoint_id(id)?))) else {
+	let Some((id, peer)) = peer else {
 		report.add(Check::skip(
 			"linked",
 			"no endpoint id known for this host (connect once by endpoint id to pin it)",
 		));
 		return;
 	};
-	let client = match super::relay::client() {
+	let _claim = relay::claim(known_hosts, vec![peer]);
+	let client = match relay::client() {
 		Ok(client) => client,
 		Err(error) => {
 			report.add(Check::warn(
@@ -1001,10 +1031,7 @@ mod host {
 	#[cfg(windows)]
 	use crate::daemon::remote::control::{self, Found};
 	use crate::daemon::remote::{
-		DEFAULT_PORT, HOST_KEYS, access, install,
-		relay::{self, default_infra},
-		serve,
-		user_keys::UserKeys,
+		DEFAULT_PORT, HOST_KEYS, access, install, relay, serve, user_keys::UserKeys,
 	};
 	#[cfg(unix)]
 	use crate::daemon::remote::{
@@ -2248,17 +2275,23 @@ mod host {
 
 	/// The relay `service` (the user's own when `user`) links to by its
 	/// `--relay`, which clients reach this host by endpoint id through:
-	/// unreachable from here, it fails the run. Skipped when the user's own
-	/// service is off it by their setting, or it links to none.
+	/// unreachable from here, it fails the run. Skipped when it links to none.
 	fn host_relay(user: bool, service: &install::Installed, report: &mut Report) {
-		if user && !relay::allowed() {
-			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.relay_off")));
-			return;
-		}
-		let infra = match &service.relay {
-			Some(asked) => relay::of_installed(asked, service.relay_ca.as_deref()),
-			None if user => relay::infra(),
-			None => default_infra(),
+		let allowed = !user || relay::allowed();
+		let asked = service
+			.relay
+			.as_deref()
+			.map(|asked| relay::of_installed(asked, service.relay_ca.as_deref()));
+		let infra = match relay::of_service(allowed, asked) {
+			Ok(Some(infra)) => infra,
+			Ok(None) => {
+				report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.relay_off")));
+				return;
+			},
+			Err(refused) => {
+				report.add(Check::fail("relay", refused.to_string()));
+				return;
+			},
 		};
 		if infra.relay.is_none() {
 			report.add(Check::skip("relay", stencil_i18n::tr!("daemon.remote_doctor.no_relay")));
@@ -2282,11 +2315,11 @@ mod host {
 		use stencil_net::relay::RelayError;
 
 		use super::*;
-		use crate::daemon::remote::user_keys::PAIRED;
+		use crate::daemon::remote::{relay::default_infra, user_keys::PAIRED};
 
 		/// `doctor --host` probes the relay the installed service's
-		/// `--relay` names, not Stencil's, and none for `none` or a user's
-		/// service whose setting is off.
+		/// `--relay` names, not Stencil's, and none for `none`; a user's
+		/// service the setting would refuse fails.
 		// The loopback relay is a dev dependency on Unix alone.
 		#[cfg(unix)]
 		#[test]
@@ -2317,7 +2350,11 @@ mod host {
 			let probed = checked(true, &url);
 			assert!(reached(&probed), "{probed:?}");
 			std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
-			assert_eq!(checked(true, &url), [Check::skip("relay", "off in settings")]);
+			assert_eq!(checked(true, "none"), [Check::skip("relay", "off in settings")]);
+			// The service would be refused: said, not skipped.
+			let refused = checked(true, &url);
+			assert_eq!(refused[0].status, super::super::Status::Fail);
+			assert!(refused[0].detail.contains("Use Stencil's relay"), "{refused:?}");
 			// The system service does not read the setting.
 			let probed = checked(false, &url);
 			assert!(reached(&probed), "{probed:?}");
@@ -2550,14 +2587,14 @@ mod tests {
 
 	use super::{super::DEFAULT_PORT, *};
 
-	/// With the relay setting off the client's relay checks are skipped
-	/// without contacting it.
+	/// With the relay off here, or a host that uses none, the client's relay
+	/// checks are skipped without contacting it, and a silent UDP port's fix
+	/// does not send there.
 	// The loopback relay is a dev dependency on Unix alone.
 	#[cfg(unix)]
 	#[test]
-	fn the_relay_is_not_contacted_while_the_setting_is_off() {
+	fn a_closed_relay_is_skipped_uncontacted_and_never_suggested() {
 		let dir = tempfile::tempdir().expect("tmp");
-		std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
 		super::super::use_settings(dir.path());
 		let serving = tokio::runtime::Runtime::new().expect("runtime");
 		let relay = serving
@@ -2569,11 +2606,34 @@ mod tests {
 			.build()
 			.expect("runtime");
 		let id = stencil_net::NodeId::from_seed(&[7; 32]).to_string();
+		let known_hosts = dir.path().join("known_hosts");
+		let checked = || {
+			let mut report = Report::default();
+			relay_checks(&runtime, Some(&id), None, &known_hosts, true, false, &mut report);
+			report.checks
+		};
+		let skipped = |why: &str| [Check::skip("relay", why), Check::skip("linked", why)];
+
+		std::fs::write(dir.path().join("settings.json"), r#"{"relay":false}"#).expect("settings");
+		assert_eq!(checked(), skipped("off in settings"));
+		std::fs::remove_file(dir.path().join("settings.json")).expect("removed");
+		std::fs::write(dir.path().join("relayless_hosts"), format!("{id}\n")).expect("marks");
+		assert_eq!(checked(), skipped("this host uses no relay"));
+		// Reached by an address, no endpoint id pinned yet: its key tells.
+		let by_key = stencil_net::NodeId::from_seed(&[7; 32]).fingerprint();
 		let mut report = Report::default();
-		relay_checks(&runtime, Some(&id), true, false, &mut report);
-		let why = "off in settings";
-		assert_eq!(report.checks, [Check::skip("relay", why), Check::skip("linked", why)]);
+		relay_checks(&runtime, None, Some(&by_key), &known_hosts, false, false, &mut report);
+		assert_eq!(report.checks, skipped("this host uses no relay"));
 		assert_eq!(relay.accepted(), 0);
+
+		let spec: HostSpec = "me@arca".parse().expect("spec");
+		let addr = SocketAddr::from(([10, 0, 0, 5], DEFAULT_PORT));
+		let silent = Err(String::from("timeout"));
+		for network in [None, Some(Network::Mesh)] {
+			let check = udp_check(&spec, addr, network, &silent, Some(&id), false);
+			let fix = check.fix.expect("a fix");
+			assert!(!fix.contains("through the relay") && fix.contains("your VPN"), "{fix}");
+		}
 	}
 
 	/// A connection that logged in on a direct path, or moved to one
@@ -2688,7 +2748,7 @@ mod tests {
 		let spec: HostSpec = "me@arca".parse().expect("spec");
 		let addr = SocketAddr::from(([10, 0, 0, 5], DEFAULT_PORT));
 		let id = "a".repeat(64);
-		let check = udp_check(&spec, addr, None, &Err(String::from("timeout")), Some(&id));
+		let check = udp_check(&spec, addr, None, &Err(String::from("timeout")), Some(&id), true);
 		assert_eq!(check.status, Status::Fail);
 		assert!(
 			check.detail.contains("no answer over UDP 8376") && check.detail.contains("firewall/NAT")
