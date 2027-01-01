@@ -1254,11 +1254,15 @@ pub(super) fn sync_tags(cx: &mut Cx<'_>) -> bool {
 		changed = true;
 	}
 	// What the chip says (the checkout's counts) keeps the bar's fit while
-	// it holds.
+	// it holds; a cut chip has no width to tell whether it would fit now.
 	if !drawn.holds(tags) {
 		draw_tags(cx.ui, el, tags);
 		drawn.set(tags);
-		cx.st.composer.bar.check();
+		if cx.ui.has_class(el, "sf-cut") {
+			cx.st.composer.bar.refit();
+		} else {
+			cx.st.composer.bar.check();
+		}
 		changed = true;
 	}
 	cx.st.composer.tags = Some((el, drawn));
