@@ -1165,10 +1165,16 @@ fn draw_place(ui: &mut stencil_ui::Document, el: NodeId, place: Place<'_>) {
 /// reviews its changes, and `span.sf-pull` (a link) with the branch's pull
 /// request (`#123`, its title in the tooltip), which opens it
 /// ([`Output::Open`]). The checkout and the pull request only while the bar
-/// takes them ([`takes_chip`]). Nowhere without a bar or a tag. True when
-/// the DOM changed.
+/// takes them ([`takes_chip`]). A bar naming the profile itself (`profile`)
+/// outranks the host's, an empty name showing none. Nowhere without a bar or
+/// a tag. True when the DOM changed.
 pub(super) fn sync_tags(cx: &mut Cx<'_>) -> bool {
 	let mut tags = cx.env.tags;
+	if let Some(profile) =
+		composer_bar(cx.st, cx.doc()).and_then(|bar| Props(bar.props()).str("profile"))
+	{
+		tags.profile = profile;
+	}
 	if !takes_chip(cx, "git") {
 		tags.git = None;
 	}
